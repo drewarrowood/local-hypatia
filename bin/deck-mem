@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""deck-mem: shared embedded hybrid (SQLite FTS5 + dense vectors) memory for the deck.
+
+Zero daemons. One SQLite file in WAL mode at /workspace/deck-memory/deck.db.
+Embeddings: BAAI/bge-small-en-v1.5 (int8 ONNX, 384-d) run on CPU via onnxruntime
++ tokenizers, loaded on demand per invocation. Falls back to FTS5-only when
+--no-embed is passed or the embedding runtime/model is unavailable.
+
+Search = Reciprocal Rank Fusion of BM25 (FTS5) and cosine similarity:
+    RRF = 1/(60 + rank_fts) + 1/(60 + rank_vec)
+
+Writes take the same flock as 'deck-run lock deck-mem'
+(/tmp/deck-locks/path.deck-mem.lock), so writers never collide with each other
+or with anything wrapped in deck-run lock deck-mem.
+
+Env overrides (testing): DECK_MEM_DB, DECK_MEM_MODEL_DIR, DECK_LOCK_DIR.
+"""
+import argparse
+import datetime as _dt
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+
+DB_PATH = os.environ.get("DECK_MEM_DB", "/workspace/deck-memory/deck.db")
+MODEL_DIR = os.environ.get(
+    "DECK_MEM_MODEL_DIR", "/workspace/deck-memory/models/bge-small-en-v1.5"
+)
+MODEL_NAME = "bge-small-en-v1.5-int8-onnx"
+EMBED_DIM = 384
+QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+LOCK_DIR = os.environ.get("DECK_LOCK_DIR", "/tmp/deck-locks")
+LOCK_PATH = os.path.join(LOCK_DIR, "path.deck-mem.lock")
+KINDS = ("claim", "finding", "note", "decision", "artifact")
+RRF_K = 60
+TZ_NAME = "America/New_York"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS entries (
+  id          INTEGER PRIMARY KEY,
+  ts          TEXT NOT NULL,            -- UTC ISO-8601, e.g. 2026-12-19T04:57:00Z
+  agent       TEXT NOT NULL,
+  room        TEXT,
+  kind        TEXT NOT NULL DEFAULT 'note',
+  src         TEXT NOT NULL DEFAULT '',
+  tags        TEXT NOT NULL DEFAULT '',
+  text        TEXT NOT NULL,
+  embedding   BLOB,                     -- float32 little-endian, L2-normalised
+  embed_model TEXT,
+  UNIQUE (agent, src, text)
+);
+CREATE INDEX IF NOT EXISTS entries_ts ON entries(ts);
+CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+  text, tags, src, agent, room,
+  content='entries', content_rowid='id',
+  tokenize='porter unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS entries_ai AFTER INSERT ON entries BEGIN
+  INSERT INTO entries_fts(rowid, text, tags, src, agent, room)
+  VALUES (new.id, new.text, new.tags, new.src, new.agent, coalesce(new.room, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS entries_ad AFTER DELETE ON entries BEGIN
+  INSERT INTO entries_fts(entries_fts, rowid, text, tags, src, agent, room)
+  VALUES ('delete', old.id, old.text, old.tags, old.src, old.agent, coalesce(old.room, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS entries_au AFTER UPDATE ON entries BEGIN
+  INSERT INTO entries_fts(entries_fts, rowid, text, tags, src, agent, room)
+  VALUES ('delete', old.id, old.text, old.tags, old.src, old.agent, coalesce(old.room, ''));
+  INSERT INTO entries_fts(rowid, text, tags, src, agent, room)
+  VALUES (new.id, new.text, new.tags, new.src, new.agent, coalesce(new.room, ''));
+END;
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+"""
+
+
+def connect(create=True):
+    if create:
+        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    elif not os.path.exists(DB_PATH):
+        sys.exit("deck-mem: no database at %s (run 'deck-mem put' first)" % DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=5.0, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=5000")
+    if create:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.executescript(SCHEMA)
+    con.execute("PRAGMA synchronous=NORMAL")
+    return con
+
+
+class WriteLock:
+    """Exclusive flock on the same file 'deck-run lock deck-mem' uses."""
+
+    def __init__(self, timeout=120.0):
+        self.timeout = timeout
+        self.fd = None
+
+    def __enter__(self):
+        os.makedirs(LOCK_DIR, exist_ok=True)
+        try:
+            self.fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o666)
+        except PermissionError:
+            self.fd = os.open(LOCK_PATH, os.O_RDWR)
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    os.close(self.fd)
+                    sys.exit("deck-mem: timed out waiting for write lock %s" % LOCK_PATH)
+                time.sleep(0.01)
+
+    def __exit__(self, *exc):
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+
+
+# ---------------------------------------------------------------- embeddings
+_embedder = None
+_embed_error = None
+
+
+def get_embedder():
+    """Return an embed(list[str]) -> np.ndarray function, or None if unavailable."""
+    global _embedder, _embed_error
+    if _embedder is not None or _embed_error is not None:
+        return _embedder
+    try:
+        os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+        import numpy as np
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        model = os.path.join(MODEL_DIR, "model_quantized.onnx")
+        tokf = os.path.join(MODEL_DIR, "tokenizer.json")
+        if not (os.path.exists(model) and os.path.exists(tokf)):
+            raise FileNotFoundError("embedding model not found in %s" % MODEL_DIR)
+        try:
+            ort.set_default_logger_severity(3)
+        except Exception:
+            pass
+        tok = Tokenizer.from_file(tokf)
+        tok.enable_truncation(max_length=512)
+        tok.enable_padding()
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = int(os.environ.get("DECK_MEM_THREADS", "2"))
+        so.inter_op_num_threads = 1
+        sess = ort.InferenceSession(model, so, providers=["CPUExecutionProvider"])
+        names = {i.name for i in sess.get_inputs()}
+
+        def embed(texts):
+            enc = tok.encode_batch(list(texts))
+            ids = np.array([e.ids for e in enc], dtype=np.int64)
+            mask = np.array([e.attention_mask for e in enc], dtype=np.int64)
+            feed = {"input_ids": ids, "attention_mask": mask}
+            if "token_type_ids" in names:
+                feed["token_type_ids"] = np.zeros_like(ids)
+            hidden = sess.run(None, feed)[0]
+            vec = hidden[:, 0, :].astype(np.float32)  # CLS pooling (bge)
+            n = np.linalg.norm(vec, axis=1, keepdims=True)
+            n[n == 0] = 1.0
+            return vec / n
+
+        _embedder = embed
+    except Exception as e:  # graceful fallback
+        _embed_error = "%s: %s" % (type(e).__name__, e)
+        _embedder = None
+    return _embedder
+
+
+def to_blob(vec):
+    import numpy as np
+    return np.asarray(vec, dtype="<f4").tobytes()
+
+
+# ---------------------------------------------------------------- helpers
+def now_utc():
+    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def local_ts(ts):
+    try:
+        from zoneinfo import ZoneInfo
+        d = _dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return d.astimezone(ZoneInfo(TZ_NAME)).strftime("%Y-%m-%d %H:%M ET")
+    except Exception:
+        return ts
+
+
+STOPWORDS = frozenset("""
+a about above after again against all am an and any are as at be because been before being
+below between both but by can could did do does doing down during each few for from further
+had has have having he her here hers herself him himself his how i if in into is it its itself
+just me more most my myself no nor not now of off on once only or other our ours ourselves out
+over own same she should so some such than that the their theirs them themselves then there
+these they this those through to too under until up very was we were what when where which
+while who whom why will with would you your yours yourself yourselves
+""".split())
+
+
+def fts_query(q):
+    toks = re.findall(r"[\w]+", q.lower())
+    toks = [t for t in toks if t]
+    content = [t for t in toks if t not in STOPWORDS]
+    # Stopwords ("which", "for", "when") otherwise give junk BM25 hits full RRF weight.
+    toks = content if content else toks
+    if not toks:
+        return None
+    seen, out = set(), []
+    for t in toks:
+        if t not in seen:
+            seen.add(t)
+            out.append('"%s"' % t.replace('"', ""))
+    return " OR ".join(out)
+
+
+def filters(args, alias=""):
+    where, params = [], []
+    p = (alias + ".") if alias else ""
+    if getattr(args, "agent", None):
+        where.append(p + "agent = ?"); params.append(args.agent)
+    if getattr(args, "room", None):
+        where.append(p + "room = ?"); params.append(args.room)
+    if getattr(args, "kind", None):
+        where.append(p + "kind = ?"); params.append(args.kind)
+    return where, params
+
+
+def fmt_entry(r, prefix=""):
+    head = "%s#%d  %s  %s  kind=%s" % (prefix, r["id"], local_ts(r["ts"]), r["agent"], r["kind"])
+    if r["room"]:
+        head += "  room=%s" % r["room"]
+    if r["src"]:
+        head += "  src=%s" % r["src"]
+    if r["tags"]:
+        head += "  tags=%s" % r["tags"]
+    return head + "\n    " + r["text"].replace("\n", "\n    ")
+
+
+def row_dict(r):
+    d = {k: r[k] for k in r.keys() if k != "embedding"}
+    d["ts_local"] = local_ts(r["ts"])
+    return d
+
+
+def db_size():
+    total = 0
+    for suf in ("", "-wal", "-shm"):
+        try:
+            total += os.path.getsize(DB_PATH + suf)
+        except OSError:
+            pass
+    return total
+
+
+# ---------------------------------------------------------------- commands
+def cmd_put(args):
+    text = sys.stdin.read() if args.stdin else (args.text or "")
+    text = text.strip()
+    if not text:
+        sys.exit("deck-mem put: empty text")
+    src = args.src or ""
+    tags = ",".join(t.strip() for t in (args.tags or "").split(",") if t.strip())
+    vec_blob, model = None, None
+    if not args.no_embed:
+        emb = get_embedder()
+        if emb is None:
+            print("deck-mem: embedding unavailable (%s); storing FTS-only" % _embed_error,
+                  file=sys.stderr)
+        else:
+            vec_blob = to_blob(emb([text])[0])
+            model = MODEL_NAME
+    con = connect()
+    with WriteLock(args.lock_timeout):
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute(
+            "SELECT id, embedding FROM entries WHERE agent=? AND src=? AND text=?",
+            (args.agent, src, text)).fetchone()
+        if row is not None:
+            # duplicate: fill in a missing embedding if we have one now
+            if row["embedding"] is None and vec_blob is not None:
+                con.execute("UPDATE entries SET embedding=?, embed_model=? WHERE id=?",
+                            (vec_blob, model, row["id"]))
+            con.execute("COMMIT")
+            status, rid = "duplicate", row["id"]
+        else:
+            cur = con.execute(
+                "INSERT INTO entries(ts, agent, room, kind, src, tags, text, embedding, embed_model)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (now_utc(), args.agent, args.room, args.kind, src, tags, text, vec_blob, model))
+            rid = cur.lastrowid
+            con.execute("COMMIT")
+            status = "inserted"
+    out = {"status": status, "id": rid, "embedded": vec_blob is not None}
+    if args.json:
+        print(json.dumps(out))
+    else:
+        print("%s id=%d%s" % (status, rid, "" if vec_blob is not None else " (no embedding)"))
+    return 0
+
+
+def cmd_embed_missing(args):
+    emb = get_embedder()
+    if emb is None:
+        sys.exit("deck-mem: embedding unavailable (%s)" % _embed_error)
+    con = connect()
+    with WriteLock(120):
+        rows = con.execute("SELECT id, text FROM entries WHERE embedding IS NULL").fetchall()
+        if rows:
+            vecs = emb([r["text"] for r in rows])
+            con.execute("BEGIN IMMEDIATE")
+            for r, v in zip(rows, vecs):
+                con.execute("UPDATE entries SET embedding=?, embed_model=? WHERE id=?",
+                            (to_blob(v), MODEL_NAME, r["id"]))
+            con.execute("COMMIT")
+    print("embedded %d entries" % len(rows))
+    return 0
+
+
+def cmd_query(args):
+    t0 = time.perf_counter()
+    con = connect(create=False)
+    top = max(1, args.top)
+    depth = max(50, top * 10)
+    where, params = filters(args)
+
+    # --- lexical: FTS5 BM25
+    fts_ids = []
+    mq = fts_query(args.question)
+    if mq:
+        sql = ("SELECT e.id, bm25(entries_fts, 1.0, 0.5, 0.3, 0.2, 0.2) AS s "
+               "FROM entries_fts JOIN entries e ON e.id = entries_fts.rowid "
+               "WHERE entries_fts MATCH ?")
+        p = [mq]
+        if where:
+            sql += " AND " + " AND ".join(w.replace("agent", "e.agent").replace("room", "e.room")
+                                          .replace("kind", "e.kind") for w in where)
+            p += params
+        sql += " ORDER BY s LIMIT ?"
+        p.append(depth)
+        try:
+            fts_ids = [r["id"] for r in con.execute(sql, p)]
+        except sqlite3.OperationalError as e:
+            print("deck-mem: FTS query failed (%s)" % e, file=sys.stderr)
+
+    # --- dense: cosine over all stored vectors
+    vec_ids, sims = [], {}
+    mode = "hybrid"
+    if args.no_embed:
+        mode = "fts-only (--no-embed)"
+    else:
+        emb = get_embedder()
+        if emb is None:
+            mode = "fts-only (embedding unavailable: %s)" % _embed_error
+        else:
+            import numpy as np
+            sql = "SELECT id, embedding FROM entries WHERE embedding IS NOT NULL"
+            p = []
+            if where:
+                sql += " AND " + " AND ".join(where)
+                p += params
+            rows = con.execute(sql, p).fetchall()
+            if rows:
+                mat = np.frombuffer(b"".join(r["embedding"] for r in rows), dtype="<f4")
+                mat = mat.reshape(len(rows), -1)
+                q = emb([QUERY_PREFIX + args.question])[0]
+                if mat.shape[1] == q.shape[0]:
+                    cos = mat @ q
+                    order = np.argsort(-cos)[:depth]
+                    ids = [rows[i]["id"] for i in order]
+                    vec_ids = ids
+                    sims = {rows[i]["id"]: float(cos[i]) for i in order}
+                else:
+                    mode = "fts-only (embedding dim mismatch)"
+
+    # --- RRF
+    scores = {}
+    for rank, rid in enumerate(fts_ids, 1):
+        scores[rid] = scores.get(rid, 0.0) + 1.0 / (RRF_K + rank)
+    for rank, rid in enumerate(vec_ids, 1):
+        scores[rid] = scores.get(rid, 0.0) + 1.0 / (RRF_K + rank)
+    ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:top]
+    results = []
+    for rid, sc in ranked:
+        r = con.execute("SELECT * FROM entries WHERE id=?", (rid,)).fetchone()
+        d = row_dict(r)
+        d["score"] = round(sc, 6)
+        d["fts_rank"] = fts_ids.index(rid) + 1 if rid in fts_ids else None
+        d["vec_rank"] = vec_ids.index(rid) + 1 if rid in vec_ids else None
+        d["cosine"] = round(sims[rid], 4) if rid in sims else None
+        results.append(d)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    if args.json:
+        print(json.dumps({"question": args.question, "mode": mode,
+                          "elapsed_ms": round(elapsed_ms, 1), "results": results}, indent=2))
+    else:
+        if not results:
+            print("(no results)  [%s, %.1f ms]" % (mode, elapsed_ms))
+        for i, d in enumerate(results, 1):
+            head = "%d. score=%.5f" % (i, d["score"])
+            if d["cosine"] is not None:
+                head += " cos=%.3f" % d["cosine"]
+            head += " fts_rank=%s vec_rank=%s" % (d["fts_rank"], d["vec_rank"])
+            head += "  #%d  %s  %s  kind=%s" % (d["id"], d["ts_local"], d["agent"], d["kind"])
+            if d["room"]:
+                head += "  room=%s" % d["room"]
+            if d["src"]:
+                head += "  src=%s" % d["src"]
+            print(head)
+            print("    " + d["text"].replace("\n", "\n    "))
+        if results:
+            print("[%s, %.1f ms]" % (mode, elapsed_ms))
+    return 0
+
+
+def cmd_recent(args):
+    con = connect(create=False)
+    where, params = filters(args)
+    sql = "SELECT * FROM entries"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY id DESC LIMIT ?"
+    rows = con.execute(sql, params + [args.limit]).fetchall()
+    if args.json:
+        print(json.dumps([row_dict(r) for r in rows], indent=2))
+    else:
+        for r in rows:
+            print(fmt_entry(r))
+    return 0
+
+
+def cmd_get(args):
+    con = connect(create=False)
+    r = con.execute("SELECT * FROM entries WHERE id=?", (args.id,)).fetchone()
+    if r is None:
+        sys.exit("deck-mem: no entry #%d" % args.id)
+    print(json.dumps(row_dict(r), indent=2) if args.json else fmt_entry(r))
+    return 0
+
+
+def cmd_delete(args):
+    con = connect()
+    with WriteLock(120):
+        con.execute("BEGIN IMMEDIATE")
+        n = con.execute("DELETE FROM entries WHERE id=?", (args.id,)).rowcount
+        con.execute("COMMIT")
+    print("deleted %d" % n)
+    return 0 if n else 1
+
+
+def cmd_stats(args):
+    con = connect(create=False)
+    n = con.execute("SELECT count(*) FROM entries").fetchone()[0]
+    n_emb = con.execute("SELECT count(*) FROM entries WHERE embedding IS NOT NULL").fetchone()[0]
+    agents = con.execute("SELECT agent, count(*) c FROM entries GROUP BY agent ORDER BY c DESC").fetchall()
+    rooms = con.execute("SELECT room, count(*) c FROM entries WHERE room IS NOT NULL AND room<>'' "
+                        "GROUP BY room ORDER BY c DESC").fetchall()
+    kinds = con.execute("SELECT kind, count(*) c FROM entries GROUP BY kind ORDER BY c DESC").fetchall()
+    models = con.execute("SELECT coalesce(embed_model,'(none)') m, count(*) c FROM entries "
+                         "GROUP BY m").fetchall()
+    jm = con.execute("PRAGMA journal_mode").fetchone()[0]
+    model_ok = os.path.exists(os.path.join(MODEL_DIR, "model_quantized.onnx"))
+    out = {
+        "db": DB_PATH,
+        "entries": n,
+        "embedded": n_emb,
+        "db_bytes": db_size(),
+        "journal_mode": jm,
+        "embedding_model": MODEL_NAME if model_ok else "(model files missing)",
+        "embedding_models_in_db": {r["m"]: r["c"] for r in models},
+        "agents": {r["agent"]: r["c"] for r in agents},
+        "rooms": {r["room"]: r["c"] for r in rooms},
+        "kinds": {r["kind"]: r["c"] for r in kinds},
+    }
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print("db: %s  (%.1f KB, journal=%s)" % (DB_PATH, out["db_bytes"] / 1024, jm))
+        print("entries: %d  (embedded: %d)" % (n, n_emb))
+        print("embedding model: %s  %s" % (out["embedding_model"], out["embedding_models_in_db"]))
+        print("agents: %s" % (", ".join("%s=%d" % kv for kv in out["agents"].items()) or "-"))
+        print("rooms: %s" % (", ".join("%s=%d" % kv for kv in out["rooms"].items()) or "-"))
+        print("kinds: %s" % (", ".join("%s=%d" % kv for kv in out["kinds"].items()) or "-"))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="deck-mem", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("put", help="store an entry (dedupes identical agent+src+text)")
+    p.add_argument("text", nargs="?", help="entry text (or use --stdin)")
+    p.add_argument("--stdin", action="store_true")
+    p.add_argument("--agent", required=True)
+    p.add_argument("--room")
+    p.add_argument("--kind", choices=KINDS, default="note")
+    p.add_argument("--src", help="path or URL the entry comes from")
+    p.add_argument("--tags", help="comma-separated tags")
+    p.add_argument("--no-embed", action="store_true", help="skip embedding (FTS-only row)")
+    p.add_argument("--lock-timeout", type=float, default=120.0)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_put)
+
+    p = sub.add_parser("query", help="hybrid FTS5 + vector search (read-only)")
+    p.add_argument("question")
+    p.add_argument("--top", type=int, default=5)
+    p.add_argument("--agent")
+    p.add_argument("--room")
+    p.add_argument("--kind", choices=KINDS)
+    p.add_argument("--no-embed", action="store_true", help="FTS5-only search")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_query)
+
+    p = sub.add_parser("recent", help="most recent entries")
+    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--agent")
+    p.add_argument("--room")
+    p.add_argument("--kind", choices=KINDS)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_recent)
+
+    p = sub.add_parser("stats", help="counts, size, model, agents, rooms")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_stats)
+
+    p = sub.add_parser("get", help="show one entry by id")
+    p.add_argument("id", type=int)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_get)
+
+    p = sub.add_parser("delete", help="delete one entry by id")
+    p.add_argument("id", type=int)
+    p.set_defaults(fn=cmd_delete)
+
+    p = sub.add_parser("embed-missing", help="embed rows stored without a vector")
+    p.set_defaults(fn=cmd_embed_missing)
+
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

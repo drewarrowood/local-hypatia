@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""hypatia: talk to Hypatia, the deck's librarian, running on local Gemma-3-12B (abliterated).
+
+  hypatia "your question"          one answer, grounded in deck-mem + live web search (auto)
+  hypatia --web "your question"    force live web search (auto-shelved to deck-mem)
+  hypatia --no-web "your question" offline/local-only answer
+  hypatia ingest <file-or-url>     extract PDF/image (with OCR fallback) or URL into deck-mem
+  hypatia chat                     interactive multi-turn chat
+  options: --web  --no-web  --web-auto  --no-rag  --ingest PATH_OR_URL  --max-tokens N  --temp T  --json  --limit N
+
+deck-mem has no 'search'/'add' verbs: retrieval uses `deck-mem query Q --top N --json`
+and saving uses `deck-mem put --agent hypatia ...`.
+Inference goes to the warm llama-server (Gemma-3-12B) on 127.0.0.1:8766 when its
+/health reports {"status":"ok"}. Only if that server is unreachable does it fall back
+to deck-llm, which loads its own copy of the model (per request, released afterwards);
+if less than 9.5 GiB RAM is available then, it refuses instead of risking an OOM.
+"""
+import argparse, importlib.machinery, importlib.util, json, os, subprocess, sys, tempfile
+import urllib.error, urllib.request
+
+HERE = "/workspace/hypatia"
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+
+def _load_hypatia_module(name):
+    """Import a Hypatia helper (ingest / web_search) from /workspace/hypatia.
+
+    Prefer the .py source. If the source is missing, load the compiled copy left in
+    /workspace/hypatia/__pycache__/<name>.cpython-XY.pyc so the web-search and
+    ingest features keep working.
+    """
+    if name in sys.modules:
+        return sys.modules[name]
+    src_path = os.path.join(HERE, name + ".py")
+    if os.path.exists(src_path):
+        return importlib.import_module(name)
+    tag = "cpython-%d%d" % sys.version_info[:2]
+    pyc_path = os.path.join(HERE, "__pycache__", "%s.%s.pyc" % (name, tag))
+    if not os.path.exists(pyc_path):
+        raise ImportError("neither %s nor %s exists" % (src_path, pyc_path))
+    loader = importlib.machinery.SourcelessFileLoader(name, pyc_path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    try:
+        loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
+    return mod
+
+
+try:
+    _ingest = _load_hypatia_module("ingest")
+    _INGEST_ERR = None
+except Exception as _e:  # keep plain questions working even if ingest is missing
+    _ingest, _INGEST_ERR = None, _e
+try:
+    _web_search = _load_hypatia_module("web_search")
+    _WEB_ERR = None
+except Exception as _e:
+    _web_search, _WEB_ERR = None, _e
+
+SYSTEM_PROMPT = os.path.join(HERE, "system_prompt.txt")
+DECK_MEM = "/workspace/bin/deck-mem"
+DECK_LLM = "/workspace/bin/deck-llm"
+MODEL = os.environ.get("DECK_LLM_MODEL", "/workspace/local-llm/models/mlabonne_gemma-3-12b-it-abliterated-Q4_K_M.gguf")
+
+# Warm llama-server holding Gemma-3-12B in RAM. Never load a second copy beside it.
+WARM_BASE = os.environ.get("HYPATIA_WARM_URL", "http://127.0.0.1:8766").rstrip("/")
+WARM_TIMEOUT = 900
+# A cold deck-llm run loads the whole 12B model (~8.6 GiB). Below this much available
+# RAM, refuse rather than risk the OOM killer on this no-swap machine.
+MIN_FALLBACK_AVAILABLE_GIB = 9.5
+
+# deck-mem's hybrid search always returns its nearest neighbours, even for unrelated
+# questions. A hit counts as relevant only if it matched keywords (fts_rank) or its
+# embedding cosine is high. Measured on this store: on-topic hits ~0.76-0.80,
+# unrelated questions ~0.33-0.49.
+MIN_COSINE = 0.62
+MIN_FTS_COSINE = 0.55
+MAX_HISTORY_TURNS = 8
+MAX_EXCERPT_CHARS = 900
+
+
+def load_system():
+    try:
+        with open(SYSTEM_PROMPT, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return "You are Hypatia of Alexandria, the deck's librarian: witty, warm, exact."
+
+
+def search_memory(query, limit=5):
+    """Return (relevant_hits, all_hits, error)."""
+    query = (query or "").strip()
+    if not query:
+        return [], [], None
+    try:
+        p = subprocess.run([DECK_MEM, "query", query, "--top", str(limit), "--json"],
+                           capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
+    except Exception as e:
+        return [], [], "deck-mem failed: %s" % e
+    if p.returncode != 0:
+        return [], [], "deck-mem exited %d: %s" % (p.returncode, p.stderr.strip()[:300])
+    try:
+        data = json.loads(p.stdout)
+    except ValueError:
+        return [], [], "deck-mem returned non-JSON output"
+    hits = []
+    for r in data.get("results", []) or []:
+        hits.append({
+            "id": r.get("id"),
+            "key": "#%s" % r.get("id"),
+            "score": r.get("score"),
+            "cosine": r.get("cosine"),
+            "fts_rank": r.get("fts_rank"),
+            "vec_rank": r.get("vec_rank"),
+            "agent": r.get("agent"),
+            "kind": r.get("kind"),
+            "src": r.get("src"),
+            "tags": r.get("tags"),
+            "ts_local": r.get("ts_local"),
+            "text": r.get("text", ""),
+        })
+    relevant = []
+    for h in hits:
+        cos = h["cosine"] if isinstance(h["cosine"], (int, float)) else 0.0
+        # keyword hits still need a moderate semantic match: FTS alone lets in
+        # neighbours that merely share a common word (e.g. "jobs").
+        if cos >= MIN_COSINE or (h["fts_rank"] is not None and cos >= MIN_FTS_COSINE):
+            h["relevant"] = True
+            relevant.append(h)
+        else:
+            h["relevant"] = False
+    return relevant, hits, None
+
+
+def remember(text, kind="note"):
+    text = (text or "").strip()
+    if not text:
+        return {"ok": False, "error": "nothing to remember"}
+    p = subprocess.run([DECK_MEM, "put", "--agent", "hypatia", "--kind", kind,
+                        "--src", "hypatia", "--tags", "hypatia", "--json", text],
+                       capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
+    if p.returncode != 0:
+        return {"ok": False, "error": (p.stderr or p.stdout).strip()[:300]}
+    try:
+        out = json.loads(p.stdout)
+    except ValueError:
+        out = {"raw": p.stdout.strip()}
+    out["ok"] = True
+    return out
+
+
+def shelves_block(relevant, rag, error):
+    if not rag:
+        return "Shelves consulted: none (memory lookup was turned off for this question)."
+    if error:
+        return "Shelves consulted: the memory lookup failed (%s). Say that the shelves could not be checked." % error
+    if not relevant:
+        return "Shelves consulted: nothing relevant found. The deck's memory has nothing on this."
+    lines = ["Shelves consulted (deck-mem excerpts):"]
+    for h in relevant:
+        txt = h["text"].strip()
+        if len(txt) > MAX_EXCERPT_CHARS:
+            txt = txt[:MAX_EXCERPT_CHARS] + " ..."
+        meta = "src=%s" % (h["src"] or "unknown")
+        if h.get("kind"):
+            meta += ", kind=%s" % h["kind"]
+        if h.get("agent"):
+            meta += ", by %s" % h["agent"]
+        lines.append("[%s] (%s)\n%s" % (h["key"], meta, txt))
+    return "\n".join(lines)
+
+
+def ask(question, history=None, rag=True, web="auto", limit=5, max_tokens=384, temp=0.7, search_query=None):
+    question = (question or "").strip()
+    history = list(history or [])
+    relevant, hits, error = ([], [], None)
+    if rag:
+        relevant, hits, error = search_memory(search_query or question, limit)
+    web_ran = False
+    web_res = None
+    if web != "off" and _web_search is not None:
+        try:
+            if _web_search.should_search(question, mode=web):
+                web_ran = True
+                web_res = _web_search.search_web(search_query or question, max_results=5, fetch_top=1,
+                                                 auto_shelve=True, shelve_async=True)
+        except Exception as e:
+            web_res = {"results": [], "warning": "web search failed: %s" % e}
+    elif web == "on" and _web_search is None:
+        web_ran = True
+        web_res = {"results": [], "warning": "web search module unavailable: %s" % _WEB_ERR}
+    blocks = [shelves_block(relevant, rag, error)]
+    if web_ran and web_res is not None:
+        blocks.append(_web_search.format_web_block(web_res) if _web_search is not None
+                      else "Web sources: unavailable.")
+    blocks.append("Question: " + question)
+    user_turn = "\n\n".join(blocks)
+    messages = [{"role": "system", "content": load_system()}]
+    messages += history[-(MAX_HISTORY_TURNS * 2):]
+    messages.append({"role": "user", "content": user_turn})
+    try:
+        reply, backend, model_name = complete(messages, max_tokens=max_tokens, temp=temp)
+    finally:
+        _join_shelve_thread(web_res)
+    return {
+        "reply": reply,
+        "question": question,
+        "rag": rag,
+        "web": web_ran,
+        "web_mode": web,
+        "web_backend": (web_res or {}).get("backend"),
+        "web_sources": [{k: r.get(k) for k in ("title", "url", "domain", "snippet", "is_pdf", "shelved", "backend")}
+                        for r in ((web_res or {}).get("results") or [])],
+        "web_warning": (web_res or {}).get("warning"),
+        "web_elapsed_ms": (web_res or {}).get("elapsed_ms"),
+        "shelved_count": ((web_res or {}).get("_shelve_stats") or {}).get("shelved_new", 0),
+        "shelved_existing": ((web_res or {}).get("_shelve_stats") or {}).get("shelved_existing", 0),
+        "shelved_urls": ((web_res or {}).get("_shelve_stats") or {}).get("shelved_urls", []),
+        "memories": relevant,
+        "candidates": hits,
+        "memory_error": error,
+        "model": model_name,
+        "inference_backend": backend,
+    }
+
+
+def _join_shelve_thread(web_res):
+    if web_res and web_res.get("_shelve_thread") is not None:
+        try:
+            web_res["_shelve_thread"].join(timeout=30)
+        except Exception:
+            pass
+
+
+def warm_health():
+    """Return 'ok' if the warm server reports {"status":"ok"}, 'unhealthy' if it answers
+    but is not ready (e.g. still loading), or 'unreachable' if nothing answers."""
+    try:
+        with urllib.request.urlopen(WARM_BASE + "/health", timeout=5) as r:
+            body = r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        # llama-server answers 503 {"status":"loading model"} while loading: it is running.
+        return "unhealthy"
+    except Exception:
+        return "unreachable"
+    try:
+        return "ok" if json.loads(body).get("status") == "ok" else "unhealthy"
+    except ValueError:
+        return "unhealthy"
+
+
+def warm_model_name():
+    try:
+        with urllib.request.urlopen(WARM_BASE + "/v1/models", timeout=5) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        mid = (data.get("data") or [{}])[0].get("id") or (data.get("models") or [{}])[0].get("name")
+        if mid:
+            return os.path.basename(mid)
+    except Exception:
+        pass
+    return os.path.basename(MODEL)
+
+
+def warm_complete(messages, max_tokens, temp):
+    payload = {"messages": messages, "temperature": float(temp), "max_tokens": int(max_tokens),
+               "stream": False}
+    req = urllib.request.Request(WARM_BASE + "/v1/chat/completions",
+                                 data=json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=WARM_TIMEOUT) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace")[:800]
+        except Exception:
+            pass
+        raise RuntimeError("warm llama-server HTTP %d: %s" % (e.code, detail))
+    except Exception as e:
+        raise RuntimeError("warm llama-server request failed: %s" % e)
+    try:
+        reply = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError("warm llama-server returned an unexpected reply: %s" % json.dumps(data)[:500])
+    return (reply or "").strip()
+
+
+def available_gib():
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / (1024.0 * 1024.0)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def complete(messages, max_tokens=384, temp=0.7):
+    """Return (reply, backend, model_name). Warm server first; deck-llm only if it is unreachable."""
+    state = warm_health()
+    if state == "ok":
+        return warm_complete(messages, max_tokens, temp), "llama-server " + WARM_BASE, warm_model_name()
+    if state == "unhealthy":
+        raise RuntimeError("the warm llama-server at %s is running but not ready (loading?); "
+                           "not starting a second model copy via deck-llm" % WARM_BASE)
+    avail = available_gib()
+    if avail is not None and avail < MIN_FALLBACK_AVAILABLE_GIB:
+        raise RuntimeError("warm llama-server at %s is unreachable, and only %.1f GiB RAM is available "
+                           "(< %.1f GiB needed to load Gemma-3-12B via deck-llm); refusing to avoid an OOM. "
+                           "Start the warm server again or free memory."
+                           % (WARM_BASE, avail, MIN_FALLBACK_AVAILABLE_GIB))
+    fd, mpath = tempfile.mkstemp(prefix="hypatia-msgs-", suffix=".json", dir=_scratch())
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(messages, f)
+        p = subprocess.run([DECK_LLM, "--messages-file", mpath, "-n", str(max_tokens),
+                            "--temp", str(temp)], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL)
+    finally:
+        try:
+            os.unlink(mpath)
+        except OSError:
+            pass
+    if p.returncode != 0:
+        raise RuntimeError("deck-llm exited %d: %s" % (p.returncode, (p.stderr or "").strip()[-800:]))
+    return p.stdout.strip(), "deck-llm (cold)", os.path.basename(MODEL)
+
+
+def _scratch():
+    d = "/tmp/deck/hypatia"
+    try:
+        os.makedirs(d, exist_ok=True)
+        return d
+    except OSError:
+        return None
+
+
+def print_sources(res, out=sys.stdout):
+    if res.get("web"):
+        ws = res.get("web_sources") or []
+        if ws:
+            print("\nWeb sources (%s, %sms):" % (res.get("web_backend") or "web", res.get("web_elapsed_ms") or 0), file=out)
+            for idx, r in enumerate(ws, 1):
+                tag = " [PDF]" if r.get("is_pdf") else ""
+                print("  [W%d] %s%s — %s" % (idx, r.get("title"), tag, r.get("url")), file=out)
+            sn = res.get("shelved_count") or 0
+            se = res.get("shelved_existing") or 0
+            if sn or se:
+                print("  Alexandria shelves: %d new copied, %d already shelved" % (sn, se), file=out)
+        elif res.get("web_warning"):
+            print("\nWeb sources: %s" % res["web_warning"], file=out)
+    if not res["rag"]:
+        print("\nShelves consulted: (memory lookup off)", file=out)
+        return
+    if res.get("memory_error"):
+        print("\nShelves consulted: memory lookup failed: %s" % res["memory_error"], file=out)
+        return
+    if not res["memories"]:
+        print("\nShelves consulted: nothing relevant in deck-mem.", file=out)
+        return
+    print("\nShelves consulted:", file=out)
+    for h in res["memories"]:
+        cos = h["cosine"]
+        print("  %s  score=%s  cos=%s  kind=%s  src=%s" % (
+            h["key"], h["score"], ("%.3f" % cos) if isinstance(cos, (int, float)) else cos,
+            h.get("kind"), h.get("src") or "-"), file=out)
+
+
+def print_ingest_result(res, as_json=False, out=sys.stdout):
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False), file=out)
+        return 0 if res.get("ok") else 1
+    if not res.get("ok"):
+        print("Ingest failed: %s" % res.get("error"), file=sys.stderr)
+        return 1
+    ocr_note = " (OCR)" if res.get("ocr_used") else ""
+    print("Shelved '%s' [%s%s]: %d page(s), %d chars -> %d new chunk(s), %d already on shelves (ids: %s)" % (
+        res.get("title"), res.get("method"), ocr_note, res.get("pages", 1), res.get("chars", 0),
+        res.get("chunks_new", 0), res.get("chunks_existing", 0),
+        ", ".join("#%s" % i for i in (res.get("ids") or [])[:8]) or "none"), file=out)
+    return 0
+
+
+def run_ingest(target, as_json):
+    if _ingest is None:
+        return print_ingest_result({"ok": False, "error": "ingest module unavailable: %s" % _INGEST_ERR}, as_json)
+    return print_ingest_result(_ingest.ingest_target(target), as_json)
+
+
+def chat(args):
+    history = []
+    rag = not args.no_rag
+    web_mode = "on" if args.web else ("off" if args.no_web else "auto")
+    print("Hypatia's reading room. Commands: /search <q>, /ingest <file|url>, /remember <text>, /rag on|off, /web on|off|auto, /clear, /quit")
+    while True:
+        try:
+            line = input("\nyou › ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nHypatia: Until next time; mind the scrolls.")
+            return 0
+        if not line:
+            continue
+        if line in ("/quit", "/exit", "/q"):
+            print("Hypatia: Until next time; mind the scrolls.")
+            return 0
+        if line == "/clear":
+            history = []
+            print("(history cleared)")
+            continue
+        if line.startswith("/rag"):
+            arg = line[4:].strip().lower()
+            if arg in ("on", "off"):
+                rag = arg == "on"
+            print("(memory lookup %s)" % ("on" if rag else "off"))
+            continue
+        if line.startswith("/web"):
+            arg = line[4:].strip().lower()
+            if arg in ("on", "off", "auto"):
+                web_mode = arg
+            print("(web search %s)" % web_mode)
+            continue
+        if line.startswith("/ingest"):
+            target = line[len("/ingest"):].strip()
+            if not target:
+                print("usage: /ingest <file-or-url>")
+                continue
+            run_ingest(target, args.json)
+            continue
+        if line.startswith("/search"):
+            q = line[len("/search"):].strip()
+            if not q:
+                print("usage: /search <query>")
+                continue
+            rel, hits, err = search_memory(q, args.limit)
+            if err:
+                print(err)
+            elif not hits:
+                print("The shelves are empty for that.")
+            else:
+                for h in hits:
+                    mark = "*" if h.get("relevant") else " "
+                    print("%s %s cos=%s fts=%s src=%s\n    %s" % (mark, h["key"], h["cosine"], h["fts_rank"], h["src"], h["text"]))
+                print("(* = relevant enough to hand to Hypatia)")
+            continue
+        if line.startswith("/remember"):
+            t = line[len("/remember"):].strip()
+            r = remember(t)
+            print(("saved %s as %s" % (r.get("status", ""), "#%s" % r.get("id"))) if r.get("ok") else "could not save: %s" % r.get("error"))
+            continue
+        try:
+            res = ask(line, history=history, rag=rag, web=web_mode, limit=args.limit,
+                      max_tokens=args.max_tokens, temp=args.temp)
+        except RuntimeError as e:
+            print("Hypatia could not answer: %s" % e)
+            continue
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            print("\nHypatia › " + res["reply"])
+            print_sources(res)
+        history.append({"role": "user", "content": line})
+        history.append({"role": "assistant", "content": res["reply"]})
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="hypatia", description="Hypatia, the deck's librarian (local Gemma-3-12B + deck-mem + live web + PDF/OCR)")
+    ap.add_argument("words", nargs="*", help="'chat', 'ingest <file|url>', or your question")
+    ap.add_argument("--no-rag", action="store_true", help="do not consult deck-mem")
+    web_grp = ap.add_mutually_exclusive_group()
+    web_grp.add_argument("--web", action="store_true", help="force live web search")
+    web_grp.add_argument("--no-web", action="store_true", help="disable live web search")
+    web_grp.add_argument("--web-auto", action="store_true", help="automatic live web search (default)")
+    ap.add_argument("--ingest", metavar="PATH_OR_URL", help="ingest a PDF, image (OCR), text file, or URL into deck-mem")
+    ap.add_argument("--max-tokens", type=int, default=384)
+    ap.add_argument("--temp", type=float, default=0.7)
+    ap.add_argument("--json", action="store_true", help="emit JSON {reply, memories, web_sources, ...}")
+    ap.add_argument("--limit", type=int, default=5, help="deck-mem hits to consider (default 5)")
+    ap.add_argument("--history-file", help="JSON list of prior {role, content} turns (used by hypatia-web)")
+    args = ap.parse_args()
+
+    if args.ingest:
+        return run_ingest(args.ingest, args.json)
+    words = args.words
+    if words and words[0] == "chat":
+        return chat(args)
+    if words and words[0] == "ingest":
+        if len(words) < 2:
+            print("usage: hypatia ingest <file-or-url>", file=sys.stderr)
+            return 2
+        return run_ingest(" ".join(words[1:]).strip(), args.json)
+    question = " ".join(words).strip()
+    if not question and not sys.stdin.isatty():
+        question = sys.stdin.read().strip()
+    if not question:
+        ap.print_help()
+        return 2
+    web_mode = "on" if args.web else ("off" if args.no_web else "auto")
+    history = []
+    if args.history_file:
+        with open(args.history_file, encoding="utf-8") as f:
+            history = json.load(f)
+    try:
+        res = ask(question, history=history, rag=not args.no_rag, web=web_mode, limit=args.limit,
+                  max_tokens=args.max_tokens, temp=args.temp)
+    except RuntimeError as e:
+        if args.json:
+            print(json.dumps({"error": str(e), "reply": "", "memories": [], "web_sources": []}))
+        else:
+            print("Hypatia could not answer: %s" % e, file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(res["reply"])
+        print_sources(res)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# hypatia-web: serve Hypatia's Alexandrian reading room (default http://127.0.0.1:8765/)
+exec python3 /workspace/hypatia/web.py "$@"

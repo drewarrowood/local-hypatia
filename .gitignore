@@ -1,0 +1,31 @@
+# Model weights and embedding models
+*.gguf
+*.onnx
+models/
+
+# Memory database and vector caches
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.npz
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Vendored third-party packages (ddgs, primp, lxml)
+vendor/
+
+# Secrets and logs
+.env
+.env.*
+*.log
+
+# Scratch
+/tmp/
+*.bak
+*.bak.*

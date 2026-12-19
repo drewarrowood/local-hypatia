@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""deck-llm: clean one-shot wrapper around llama.cpp (CPU) + Gemma-3-12B-it.
+
+Prints only the model's reply on stdout and exits on its own (never waits on stdin).
+Every inference run goes through `deck-run heavy --agent llm`.
+
+Usage:
+  deck-llm "prompt"
+  echo "prompt" | deck-llm
+  deck-llm --system "You are terse." "prompt"
+  deck-llm --messages-file turns.json        # [{"role":"user","content":...}, {"role":"assistant",...}, ...]
+
+Options: --system TEXT | --system-file PATH, -n/--max-tokens N (384), --temp T (0.7),
+         -t/--threads N (6), -c/--ctx N (4096), --seed N, --stats (perf line to stderr),
+         --agent NAME (deck-run agent label, default llm), --timeout SEC (deck-run slot wait).
+"""
+import argparse, json, os, re, subprocess, sys, tempfile
+
+LLAMA = "/workspace/local-llm/llama.cpp/llama-completion"
+MODEL = os.environ.get("DECK_LLM_MODEL", "/workspace/local-llm/models/mlabonne_gemma-3-12b-it-abliterated-Q4_K_M.gguf")
+DECK_RUN = "/workspace/bin/deck-run"
+
+
+def scratch_dir(agent):
+    try:
+        d = subprocess.run([DECK_RUN, "scratch", "--agent", agent], capture_output=True,
+                           text=True, timeout=30).stdout.strip()
+        if d:
+            os.makedirs(d, exist_ok=True)
+            return d
+    except Exception:
+        pass
+    d = "/tmp/deck/" + agent
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def clean_special(text):
+    # keep user/assistant text from smuggling chat-template control tokens
+    return (text or "").replace("<start_of_turn>", "< start_of_turn >").replace("<end_of_turn>", "< end_of_turn >")
+
+
+def split_conversation(system, messages):
+    """Return (system_text, user_text) for llama-completion conversation mode.
+
+    llama-completion's raw-prompt mode (-no-cnv) produced replies that began with stray
+    fragments on this Gemma build, so we let conversation mode apply the chat template.
+    Gemma has no system role; llama.cpp folds -sys into the first user turn. Earlier
+    turns, if any, are written into the user text as a labelled transcript.
+    """
+    msgs = []
+    for m in messages:
+        role = "assistant" if m.get("role") == "assistant" else ("system" if m.get("role") == "system" else "user")
+        msgs.append((role, clean_special(m.get("content", "")).strip()))
+    sys_parts = [system.strip()] if system and system.strip() else []
+    sys_parts += [c for r, c in msgs if r == "system" and c]
+    turns = [(r, c) for r, c in msgs if r != "system"]
+    if not turns or turns[-1][0] != "user":
+        raise SystemExit("deck-llm: the last message must be from the user")
+    if len(turns) == 1:
+        user_text = turns[-1][1]
+    else:
+        lines = ["Here is our conversation so far:", ""]
+        for r, c in turns[:-1]:
+            lines.append(("You: " if r == "assistant" else "User: ") + c)
+        lines += ["", "Now the User says:", turns[-1][1]]
+        user_text = "\n".join(lines)
+    return "\n\n".join(sys_parts), user_text
+
+
+def strip_reply(raw):
+    text = raw.replace("\r", "")
+    text = re.sub(r"\s*\[end of text\]\s*$", "", text)
+    text = re.sub(r"\s*<end_of_turn>\s*$", "", text)
+    text = re.sub(r"^\s*(model\n)", "", text)
+    return text.strip()
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="deck-llm", description="one-shot Gemma-3-12B reply via llama.cpp (CPU)")
+    ap.add_argument("prompt", nargs="*", help="prompt text (or stdin)")
+    ap.add_argument("--system", help="system prompt text")
+    ap.add_argument("--system-file", help="file containing the system prompt")
+    ap.add_argument("--messages-file", help="JSON list of {role, content} turns; last must be user")
+    ap.add_argument("-n", "--max-tokens", type=int, default=384)
+    ap.add_argument("--temp", type=float, default=0.7)
+    ap.add_argument("-t", "--threads", type=int, default=6)
+    ap.add_argument("-c", "--ctx", type=int, default=4096)
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--stats", action="store_true", help="print llama.cpp perf stats to stderr")
+    ap.add_argument("--agent", default="llm", help="deck-run agent label (default llm)")
+    ap.add_argument("--timeout", type=int, default=None, help="deck-run slot wait timeout (s)")
+    ap.add_argument("--model", default=MODEL)
+    args = ap.parse_args()
+
+    system = args.system or ""
+    if args.system_file:
+        with open(args.system_file, encoding="utf-8") as f:
+            system = f.read()
+
+    if args.messages_file:
+        with open(args.messages_file, encoding="utf-8") as f:
+            messages = json.load(f)
+        if not isinstance(messages, list) or not messages:
+            raise SystemExit("deck-llm: --messages-file must hold a non-empty JSON list")
+    else:
+        prompt = " ".join(args.prompt).strip()
+        if not prompt and not sys.stdin.isatty():
+            prompt = sys.stdin.read().strip()
+        if not prompt:
+            ap.error("no prompt given")
+        messages = [{"role": "user", "content": prompt}]
+
+    if not os.path.exists(args.model):
+        raise SystemExit("deck-llm: model not found: " + args.model)
+
+    tmp = tempfile.mkdtemp(prefix="deck-llm-", dir=scratch_dir(args.agent))
+    try:
+        ppath = os.path.join(tmp, "prompt.txt")
+        lpath = os.path.join(tmp, "llama.log")
+        sys_text, user_text = split_conversation(system, messages)
+        spath = os.path.join(tmp, "system.txt")
+        with open(ppath, "w", encoding="utf-8") as f:
+            f.write(user_text)
+        with open(spath, "w", encoding="utf-8") as f:
+            f.write(sys_text)
+        cmd = [LLAMA, "-m", args.model, "-t", str(args.threads), "-c", str(args.ctx),
+               "-n", str(args.max_tokens), "--temp", str(args.temp),
+               "-cnv", "-st", "--jinja", "--no-display-prompt", "--simple-io", "--log-file", lpath,
+               "-f", ppath]
+        if sys_text:
+            cmd += ["-sysf", spath]
+        if args.seed is not None:
+            cmd += ["--seed", str(args.seed)]
+        run = [DECK_RUN, "heavy", "--agent", args.agent]
+        if args.timeout is not None:
+            run += ["--timeout", str(args.timeout)]
+        run += ["--"] + cmd
+        p = subprocess.run(run, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        log = ""
+        if os.path.exists(lpath):
+            with open(lpath, encoding="utf-8", errors="replace") as f:
+                log = f.read()
+        if p.returncode != 0:
+            sys.stderr.write(p.stderr)
+            sys.stderr.write(log[-3000:])
+            sys.stderr.write("deck-llm: llama.cpp/deck-run exited %d\n" % p.returncode)
+            return p.returncode or 1
+        reply = strip_reply(p.stdout)
+        if args.stats:
+            for line in log.splitlines():
+                if "prompt eval time" in line or "       eval time" in line or "load time" in line:
+                    sys.stderr.write(line.split(" I ", 1)[-1].strip() + "\n")
+        sys.stdout.write(reply + "\n")
+        return 0
+    finally:
+        for n in os.listdir(tmp):
+            try:
+                os.unlink(os.path.join(tmp, n))
+            except OSError:
+                pass
+        try:
+            os.rmdir(tmp)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())
